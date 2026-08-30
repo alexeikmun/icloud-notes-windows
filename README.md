@@ -10,10 +10,8 @@ iCloud Notes desktop app for Windows. Loads [icloud.com/notes](https://www.iclou
 
 ## Features
 
-- **System tray** - close hides to tray; left-click toggles the window
 - **Safari user-agent** - Apple web session compatibility
 - **Cookie persistence** - stay signed in across restarts
-- **Start with Windows** - installer registers a login item
 - **Deep link** - `icloud-notes://` protocol handler
 
 ## Installation
@@ -32,12 +30,11 @@ This app is **not affiliated with Apple**. It is an unofficial desktop wrapper a
 
 ## Development
 
-Requires Rust (MSVC), WebView2, and Bun. Sibling crate [`tauri-tray-base`](https://github.com/taylorivanoff/tauri-tray-base) must sit at `../../tauri-tray-base` relative to this repo (i.e. `Projects/tauri-tray-base`).
+Requires Rust (MSVC), WebView2, and Node.js (or Bun).
 
 ```bash
-bun install
-bun run icon          # regenerate icons from icon.png
-bun run dev
+npm install
+npm run dev
 ```
 
 ### Release build
