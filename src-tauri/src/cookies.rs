@@ -1,24 +1,25 @@
-//! Apple cookie persistence — mirrors electron icloud-windows-base/cookies.js.
-//! Session cookies (no expiry from Apple) get a ~180-day TTL so they survive quit.
+//! WebView2 owns the session across restarts. Import the legacy JSON snapshot once.
+//! Apple controls server-side validity and explicit cookie expirations.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use cookie::SameSite;
-use tauri::webview::Cookie;
 use tauri::{AppHandle, Manager, WebviewWindow};
-use time::{Duration, OffsetDateTime};
 
 #[cfg(windows)]
-use crate::cookies_webview2;
+use crate::cookies_webview2::{
+    get_all_cookies as snapshot_live_cookies, set_stored_cookies as apply_stored_cookies,
+};
+#[cfg(not(windows))]
+use {cookie::SameSite, tauri::webview::Cookie, time::OffsetDateTime};
 
-const SESSION_COOKIE_TTL_SECS: i64 = 180 * 24 * 60 * 60;
+const PERSIST_COOKIE_TTL_SECS: i64 = 399 * 24 * 60 * 60;
+const KEEPALIVE_INTERVAL_SECS: i64 = 45 * 60;
 
-static APPLYING: AtomicBool = AtomicBool::new(false);
-static LAST_FINGERPRINT: Mutex<String> = Mutex::new(String::new());
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 pub struct Quitting(pub AtomicBool);
@@ -27,15 +28,15 @@ impl Quitting {
     pub fn get(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
-    pub fn set(&self, val: bool) {
-        self.0.store(val, Ordering::SeqCst);
+
+    /// Marks quitting and returns true only on the first caller.
+    pub fn begin(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct StoredCookie {
-    #[serde(default)]
-    pub url: String,
     pub name: String,
     pub value: String,
     pub domain: String,
@@ -49,17 +50,26 @@ pub struct StoredCookie {
     pub same_site: String,
 }
 
-pub fn cookie_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir: {e}"))?;
-    Ok(dir.join("cookies.json"))
+#[derive(Debug, Clone)]
+pub(crate) struct LiveCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: String,
+    pub expiration_date: Option<i64>,
 }
 
 pub fn is_apple_family_domain(domain: &str) -> bool {
-    let d = domain.to_ascii_lowercase();
-    d.contains("icloud.com") || d.contains("apple.com")
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    d == "icloud.com"
+        || d.ends_with(".icloud.com")
+        || d == "apple.com"
+        || d.ends_with(".apple.com")
+        || d == "icloud.com.cn"
+        || d.ends_with(".icloud.com.cn")
 }
 
 fn now_unix() -> i64 {
@@ -69,64 +79,66 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn ensure_parent(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
-    }
-    Ok(())
+/// Apple's 2FA trusted-browser cookie on `idmsa.apple.com` is `DES<64-hex>` (or `DES`).
+fn is_des_trust_cookie_name(upper: &str) -> bool {
+    upper == "DES"
+        || (upper.starts_with("DES")
+            && upper.len() >= 19
+            && upper[3..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn is_apple_auth_cookie_name(name: &str) -> bool {
+// Sign-in hints and 2FA trust alone don't justify a background request.
+fn is_primary_icloud_session_cookie(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n == "X-APPLE-WEBAUTH-TOKEN" || n.starts_with("X-APPLE-DS-WEB-SESSION")
+}
+
+fn is_session_related(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     n.starts_with("X-APPLE-WEBAUTH")
         || n.starts_with("X-APPLE-DS-WEB-SESSION")
-        || matches!(n.as_str(), "MYACINFO" | "AASP" | "ACN01" | "DES" | "DSID")
+        || is_des_trust_cookie_name(&n)
+        || matches!(
+            n.as_str(),
+            "X-APPLE-UNIQUE-CLIENT-ID" | "X-APPLE-WEB-KB" | "DSID" | "PCV"
+        )
 }
 
-/// Electron keeps Chromium's leading `.` on apex domain cookies. Tauri strips it.
+/// Fallback domain normalization when reading via Tauri's `cookie::Cookie` (non-Windows).
+#[cfg_attr(windows, allow(dead_code))]
 fn persist_domain(domain: &str) -> String {
     let trimmed = domain.trim();
     if trimmed.starts_with('.') {
         return trimmed.to_ascii_lowercase();
     }
     let d = trimmed.to_ascii_lowercase();
-    if d == "icloud.com" || d == "apple.com" {
+    if d == "icloud.com" || d == "apple.com" || d == "icloud.com.cn" {
         format!(".{d}")
     } else {
         d
     }
 }
 
-fn cookie_url(domain: &str, path: &str) -> String {
-    let host = domain.trim_start_matches('.');
-    let path = if path.is_empty() { "/" } else { path };
-    format!("https://{host}{path}")
+fn cookie_key(name: &str, domain: &str, path: &str) -> (String, String, String) {
+    let p = if path.is_empty() { "/" } else { path };
+    (
+        name.to_string(),
+        domain.trim().to_ascii_lowercase(),
+        p.to_string(),
+    )
 }
 
-pub fn has_apple_auth(cookies: &[StoredCookie]) -> bool {
-    cookies.iter().any(|c| is_apple_auth_cookie_name(&c.name))
+fn has_primary_icloud_session(cookies: &[LiveCookie], now: i64) -> bool {
+    cookies.iter().any(|c| {
+        !c.value.is_empty()
+            && c.secure
+            && c.expiration_date.is_none_or(|exp| exp > now)
+            && is_apple_family_domain(&c.domain)
+            && is_primary_icloud_session_cookie(&c.name)
+    })
 }
 
-/// Never overwrite on-disk auth cookies with a logged-out webview snapshot.
-fn should_skip_auth_clobber(path: &Path, cookies: &[StoredCookie]) -> bool {
-    let Some(existing) = read_cookie_file(path) else {
-        return false;
-    };
-    if cookies.is_empty() && !existing.is_empty() {
-        return has_apple_auth(&existing);
-    }
-    has_apple_auth(&existing) && !has_apple_auth(cookies)
-}
-
-fn fingerprint(cookies: &[StoredCookie]) -> String {
-    let mut parts: Vec<String> = cookies
-        .iter()
-        .map(|c| format!("{}\n{}\n{}", c.name, c.domain, c.value))
-        .collect();
-    parts.sort();
-    parts.join("\0")
-}
-
+#[cfg(not(windows))]
 fn same_site_str(cookie: &Cookie<'_>) -> String {
     match cookie.same_site() {
         Some(SameSite::None) => "no_restriction".into(),
@@ -135,38 +147,99 @@ fn same_site_str(cookie: &Cookie<'_>) -> String {
     }
 }
 
-fn serialize_cookie(cookie: &Cookie<'_>) -> Option<StoredCookie> {
-    let raw_domain = cookie.domain()?.to_string();
-    if !is_apple_family_domain(&raw_domain) {
-        return None;
+/// Persist session-only login cookies, leaving Apple's explicit expirations intact.
+fn plan_poll_promotion(live: &[LiveCookie], now: i64) -> Vec<StoredCookie> {
+    live.iter()
+        .filter(|c| {
+            c.expiration_date.is_none()
+                && c.secure
+                && !c.value.is_empty()
+                && is_apple_family_domain(&c.domain)
+                && is_session_related(&c.name)
+        })
+        .map(|c| StoredCookie {
+            name: c.name.clone(),
+            value: c.value.clone(),
+            domain: c.domain.clone(),
+            path: c.path.clone(),
+            secure: c.secure,
+            http_only: c.http_only,
+            expiration_date: now + PERSIST_COOKIE_TTL_SECS,
+            same_site: c.same_site.clone(),
+        })
+        .collect()
+}
+
+/// Never combine a rotated live session with stale credentials from an old snapshot.
+fn plan_startup_restore(
+    live: &[LiveCookie],
+    disk: Vec<StoredCookie>,
+    now: i64,
+) -> Vec<StoredCookie> {
+    // An earlier partial import may have installed the token but missed its
+    // companion cookies. Only fill those gaps for a matching session.
+    if live.iter().any(|current| {
+        is_apple_family_domain(&current.domain)
+            && (is_primary_icloud_session_cookie(&current.name)
+                || current.name.eq_ignore_ascii_case("X-APPLE-WEBAUTH-USER"))
+            && !disk.iter().any(|old| {
+                old.name == current.name
+                    && old.domain.eq_ignore_ascii_case(&current.domain)
+                    && old.path == current.path
+                    && old.value == current.value
+                    && old.expiration_date > now
+                    && old.secure
+            })
+    }) {
+        return Vec::new();
     }
-    let domain = persist_domain(&raw_domain);
-    let path = cookie.path().unwrap_or("/").to_string();
-    let expiration_date = cookie
-        .expires_datetime()
-        .map(|dt| dt.unix_timestamp())
-        .unwrap_or_else(|| now_unix() + SESSION_COOKIE_TTL_SECS);
-
-    Some(StoredCookie {
-        url: cookie_url(&domain, &path),
-        name: cookie.name().to_string(),
-        value: cookie.value().to_string(),
-        domain,
-        path,
-        secure: cookie.secure().unwrap_or(true),
-        http_only: cookie.http_only().unwrap_or(false),
-        expiration_date,
-        same_site: same_site_str(cookie),
-    })
+    let mut seen: HashSet<_> = live
+        .iter()
+        .map(|c| cookie_key(&c.name, &c.domain, &c.path))
+        .collect();
+    let mut missing = Vec::new();
+    for mut c in disk {
+        if !c.secure
+            || c.value.is_empty()
+            || c.expiration_date <= now
+            || !is_apple_family_domain(&c.domain)
+            || !is_session_related(&c.name)
+            || !seen.insert(cookie_key(&c.name, &c.domain, &c.path))
+        {
+            continue;
+        }
+        c.domain = c.domain.trim().to_ascii_lowercase();
+        if c.path.is_empty() {
+            c.path = "/".to_string();
+        }
+        missing.push(c);
+    }
+    missing
 }
 
-fn snapshot_apple_cookies(window: &WebviewWindow) -> Result<Vec<StoredCookie>, String> {
-    let all = window
-        .cookies()
-        .map_err(|e| format!("cookies(): {e}"))?;
-    Ok(all.iter().filter_map(serialize_cookie).collect())
+#[cfg(not(windows))]
+fn snapshot_live_cookies(window: &WebviewWindow) -> Result<Vec<LiveCookie>, String> {
+    let all = window.cookies().map_err(|e| format!("cookies(): {e}"))?;
+    Ok(all
+        .iter()
+        .filter_map(|c| {
+            let domain = persist_domain(c.domain()?);
+            let exp = c.expires_datetime().map(|dt| dt.unix_timestamp());
+            Some(LiveCookie {
+                name: c.name().to_string(),
+                value: c.value().to_string(),
+                domain,
+                path: c.path().unwrap_or("/").to_string(),
+                secure: c.secure().unwrap_or(true),
+                http_only: c.http_only().unwrap_or(false),
+                same_site: same_site_str(c),
+                expiration_date: exp,
+            })
+        })
+        .collect())
 }
 
+#[cfg(not(windows))]
 fn to_tauri_cookie(stored: &StoredCookie) -> Cookie<'static> {
     let same_site = match stored.same_site.as_str() {
         "no_restriction" | "none" => SameSite::None,
@@ -175,7 +248,7 @@ fn to_tauri_cookie(stored: &StoredCookie) -> Cookie<'static> {
     };
 
     let expires = OffsetDateTime::from_unix_timestamp(stored.expiration_date)
-        .unwrap_or_else(|_| OffsetDateTime::now_utc() + Duration::days(180));
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
 
     Cookie::build((stored.name.clone(), stored.value.clone()))
         .domain(stored.domain.clone())
@@ -187,160 +260,102 @@ fn to_tauri_cookie(stored: &StoredCookie) -> Cookie<'static> {
         .build()
 }
 
-fn apply_stored_cookie(window: &WebviewWindow, stored: &StoredCookie) -> bool {
-    #[cfg(windows)]
-    {
-        match cookies_webview2::set_stored_cookie(window, stored) {
-            Ok(()) => return true,
-            Err(e) => eprintln!(
-                "[cookies] webview2 set failed {}, falling back: {e}",
-                stored.name
-            ),
-        }
+#[cfg(not(windows))]
+fn apply_stored_cookies(window: &WebviewWindow, cookies: &[StoredCookie]) -> Result<usize, String> {
+    for stored in cookies {
+        window
+            .set_cookie(to_tauri_cookie(stored))
+            .map_err(|e| e.to_string())?;
     }
-    match window.set_cookie(to_tauri_cookie(stored)) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("[cookies] set failed {}: {e}", stored.name);
-            false
-        }
-    }
+    Ok(cookies.len())
 }
 
-fn read_cookie_file(path: &Path) -> Option<Vec<StoredCookie>> {
-    let raw = fs::read_to_string(path).ok()?;
-    let cookies: Vec<StoredCookie> = serde_json::from_str(&raw).ok()?;
-    if cookies.is_empty() {
-        None
-    } else {
-        Some(cookies)
-    }
+pub fn webview_has_primary_session(window: &WebviewWindow) -> Result<bool, String> {
+    Ok(has_primary_icloud_session(
+        &snapshot_live_cookies(window)?,
+        now_unix(),
+    ))
 }
 
-/// True when the webview cookie jar contains Apple auth markers.
-pub fn webview_has_apple_auth(window: &WebviewWindow) -> Result<bool, String> {
-    let cookies = snapshot_apple_cookies(window)?;
-    Ok(has_apple_auth(&cookies))
-}
-
-/// Restore persisted Apple cookies into the webview. Call from a non-WebView2 UI thread.
-pub fn load_persisted_cookies(app: &AppHandle, window: &WebviewWindow) -> Result<bool, String> {
-    let path = cookie_file_path(app)?;
-    let Some(cookies) = read_cookie_file(&path) else {
-        return Ok(false);
+/// Import older releases' plaintext backup before the first navigation. Never
+/// write a second copy that could undo sign-out on the next launch.
+pub fn load_persisted_cookies(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+    let path = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("cookies.json");
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
     };
-
-    APPLYING.store(true, Ordering::SeqCst);
-    let result = (|| {
-        let mut applied = 0usize;
-        for stored in &cookies {
-            if stored.name.is_empty() || stored.domain.is_empty() {
-                continue;
-            }
-            if apply_stored_cookie(window, stored) {
-                applied += 1;
-            }
+    let disk = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let live = snapshot_live_cookies(window)?;
+    let missing = plan_startup_restore(&live, disk, now_unix());
+    if !missing.is_empty() {
+        if apply_stored_cookies(window, &missing)? != missing.len() {
+            return Err("incomplete cookie import".into());
         }
-        if let Ok(mut fp) = LAST_FINGERPRINT.lock() {
-            *fp = fingerprint(&cookies);
+        let saved = snapshot_live_cookies(window)?;
+        if !missing.iter().all(|c| {
+            saved.iter().any(|s| {
+                s.name == c.name
+                    && s.domain == c.domain
+                    && s.path == c.path
+                    && s.value == c.value
+                    && s.expiration_date.is_some()
+            })
+        }) {
+            return Err("cookie import not confirmed".into());
         }
-        if applied == 0 {
-            return Err("no cookies applied".into());
-        }
-        eprintln!("[cookies] applied {applied} cookies from disk");
-        Ok(true)
-    })();
-    APPLYING.store(false, Ordering::SeqCst);
-    result
+    }
+    fs::remove_file(path).map_err(|e| format!("retire legacy snapshot: {e}"))
 }
 
-/// Snapshot Apple cookies from the webview and write cookies.json.
-pub fn save_persisted_cookies(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
-    if APPLYING.load(Ordering::SeqCst) {
-        return Ok(());
+pub fn save_persisted_cookies(window: &WebviewWindow) -> Result<bool, String> {
+    let _guard = SAVE_LOCK.lock().map_err(|e| e.to_string())?;
+    let live = snapshot_live_cookies(window)?;
+    let now = now_unix();
+    let changes = plan_poll_promotion(&live, now);
+    if !changes.is_empty() && apply_stored_cookies(window, &changes)? != changes.len() {
+        return Err("incomplete cookie save".into());
     }
-
-    let cookies = snapshot_apple_cookies(window)?;
-    let path = cookie_file_path(app)?;
-    if should_skip_auth_clobber(&path, &cookies) {
-        return Ok(());
-    }
-
-    let next = fingerprint(&cookies);
-    {
-        let mut fp = LAST_FINGERPRINT.lock().map_err(|e| e.to_string())?;
-        if *fp == next {
-            return Ok(());
-        }
-        *fp = next;
-    }
-
-    ensure_parent(&path)?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let json = serde_json::to_string_pretty(&cookies).map_err(|e| e.to_string())?;
-    fs::write(&tmp, json).map_err(|e| format!("write tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
-    Ok(())
-}
-
-/// Persist cookies immediately when the webview shows an authenticated session.
-pub fn save_persisted_cookies_if_authed(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
-    if !webview_has_apple_auth(window)? {
-        return Ok(());
-    }
-    save_persisted_cookies(app, window)
-}
-
-/// Wipe Apple session cookies + persisted cookies.json (and browsing data).
-/// Call from a non-WebView2 UI thread on Windows.
-#[allow(dead_code)]
-pub fn clear_session(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
-    APPLYING.store(true, Ordering::SeqCst);
-    let result = (|| {
-        if let Ok(all) = window.cookies() {
-            for cookie in all {
-                let domain = cookie.domain().unwrap_or("");
-                if is_apple_family_domain(domain) {
-                    if let Err(e) = window.delete_cookie(cookie) {
-                        eprintln!("[cookies] delete failed: {e}");
-                    }
-                }
-            }
-        }
-        if let Err(e) = window.clear_all_browsing_data() {
-            eprintln!("[cookies] clear browsing data: {e}");
-        }
-
-        let path = cookie_file_path(app)?;
-        ensure_parent(&path)?;
-        fs::write(&path, "[]").map_err(|e| format!("write cookies.json: {e}"))?;
-        if let Ok(mut fp) = LAST_FINGERPRINT.lock() {
-            *fp = String::new();
-        }
-        Ok(())
-    })();
-    APPLYING.store(false, Ordering::SeqCst);
-    result
+    Ok(has_primary_icloud_session(&live, now))
 }
 
 fn is_quitting(app: &AppHandle) -> bool {
-    app.try_state::<Quitting>().map(|q| q.get()).unwrap_or(false)
+    app.try_state::<Quitting>()
+        .map(|q| q.get())
+        .unwrap_or(false)
 }
 
-/// Periodic poll so we catch auth cookies without a cookie-changed event.
+/// Keep Apple in control of the cookie jar while signing in and loading Notes.
+/// Only persist session-only credentials on close or after validation.
 pub fn start_cookie_poller(app: AppHandle, window: WebviewWindow) {
     std::thread::spawn(move || {
+        let mut deadline = now_unix() + KEEPALIVE_INTERVAL_SECS;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             if is_quitting(&app) {
                 break;
             }
-            if APPLYING.load(Ordering::SeqCst) {
+            let now = now_unix();
+            if now < deadline && deadline - now <= KEEPALIVE_INTERVAL_SECS {
                 continue;
             }
-            if let Err(e) = save_persisted_cookies(&app, &window) {
-                eprintln!("[cookies] poll: {e}");
-            }
+            let result = webview_has_primary_session(&window).and_then(|signed_in| {
+                if signed_in && crate::validate_session(&window)? && !is_quitting(&app) {
+                    save_persisted_cookies(&window)?;
+                }
+                Ok(())
+            });
+            deadline = now_unix()
+                + if result.is_ok() {
+                    KEEPALIVE_INTERVAL_SECS
+                } else {
+                    5 * 60
+                };
         }
     });
 }
@@ -351,55 +366,157 @@ mod tests {
 
     fn sample_auth_cookie() -> StoredCookie {
         StoredCookie {
-            url: "https://icloud.com/".into(),
             name: "X-APPLE-WEBAUTH-TOKEN".into(),
             value: "secret".into(),
             domain: ".icloud.com".into(),
             path: "/".into(),
             secure: true,
             http_only: true,
-            expiration_date: 999_999_999,
+            expiration_date: 2_000_000_000,
             same_site: "lax".into(),
         }
     }
 
-    fn write_cookie_file(path: &Path, cookies: &[StoredCookie]) {
-        let parent = path.parent().unwrap();
-        fs::create_dir_all(parent).unwrap();
-        let json = serde_json::to_string_pretty(cookies).unwrap();
-        fs::write(path, json).unwrap();
+    fn sample_live(name: &str, value: &str, domain: &str, exp: Option<i64>) -> LiveCookie {
+        LiveCookie {
+            name: name.into(),
+            value: value.into(),
+            domain: domain.into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: "lax".into(),
+            expiration_date: exp,
+        }
     }
 
     #[test]
-    fn has_apple_auth_recognizes_common_markers() {
-        assert!(has_apple_auth(&[sample_auth_cookie()]));
-        assert!(has_apple_auth(&[StoredCookie {
-            name: "aasp".into(),
-            ..sample_auth_cookie()
-        }]));
-        assert!(!has_apple_auth(&[StoredCookie {
-            name: "pref".into(),
-            ..sample_auth_cookie()
-        }]));
-    }
-
-    #[test]
-    fn skip_auth_clobber_protects_saved_session() {
-        let dir = std::env::temp_dir().join(format!("icloud-cookies-test-{}", std::process::id()));
-        let path = dir.join("cookies.json");
-        write_cookie_file(&path, &[sample_auth_cookie()]);
-
-        assert!(should_skip_auth_clobber(&path, &[]));
-        assert!(should_skip_auth_clobber(
-            &path,
-            &[StoredCookie {
-                name: "pref".into(),
-                ..sample_auth_cookie()
-            }]
+    fn only_live_tokens_trigger_validation() {
+        let now = 1_800_000_000;
+        for name in [
+            "X-APPLE-WEBAUTH-USER",
+            "X-APPLE-WEBAUTH-LOGIN",
+            "DES",
+            "aasp",
+        ] {
+            assert!(!has_primary_icloud_session(
+                &[sample_live(name, "v", ".icloud.com", None)],
+                now
+            ));
+        }
+        let token = "X-APPLE-WEBAUTH-TOKEN";
+        assert!(!has_primary_icloud_session(
+            &[
+                sample_live(token, "", ".icloud.com", None),
+                sample_live(token, "v", ".icloud.com", Some(now)),
+                sample_live(token, "v", "noticloud.com", None),
+            ],
+            now
         ));
-        assert!(!should_skip_auth_clobber(&path, &[sample_auth_cookie()]));
+        assert!(has_primary_icloud_session(
+            &[sample_live(token, "v", ".icloud.com", Some(now + 1))],
+            now
+        ));
+    }
 
-        let _ = fs::remove_dir_all(dir);
+    #[test]
+    fn startup_restore_does_not_mix_in_stale_account_cookies() {
+        let live = [sample_live(
+            "X-APPLE-WEBAUTH-TOKEN",
+            "rotated",
+            ".icloud.com",
+            None,
+        )];
+        let old = vec![
+            sample_auth_cookie(),
+            StoredCookie {
+                name: "X-APPLE-WEBAUTH-USER".into(),
+                ..sample_auth_cookie()
+            },
+        ];
+        assert!(plan_startup_restore(&live, old, 1_800_000_000).is_empty());
+    }
+
+    #[test]
+    fn matching_legacy_session_fills_missing_companions_only() {
+        let live = [sample_live(
+            "X-APPLE-WEBAUTH-TOKEN",
+            "secret",
+            ".icloud.com",
+            None,
+        )];
+        let companion = StoredCookie {
+            name: "X-APPLE-WEB-KB".into(),
+            ..sample_auth_cookie()
+        };
+        let disk = vec![sample_auth_cookie(), companion.clone()];
+        assert_eq!(
+            plan_startup_restore(&live, disk, 1_800_000_000),
+            vec![companion]
+        );
+    }
+
+    #[test]
+    fn legacy_import_skips_expired_spoofed_and_duplicate_cookies() {
+        let now = 1_800_000_000;
+        let disk = vec![
+            StoredCookie {
+                expiration_date: now,
+                ..sample_auth_cookie()
+            },
+            StoredCookie {
+                domain: "apple.com.example".into(),
+                ..sample_auth_cookie()
+            },
+            sample_auth_cookie(),
+            sample_auth_cookie(),
+        ];
+        assert_eq!(
+            plan_startup_restore(&[], disk, now),
+            vec![sample_auth_cookie()]
+        );
+    }
+
+    #[test]
+    fn persist_session_only_auth_without_changing_explicit_expiry_or_scope() {
+        let now = 1_800_000_000;
+        let live = [
+            sample_live("X-APPLE-WEBAUTH-TOKEN", "tok", ".icloud.com", None),
+            sample_live(
+                "DES5c14858a1b2c3d4e5f60718293a4b5c6",
+                "trust",
+                "idmsa.apple.com",
+                None,
+            ),
+            sample_live("DES", "trust", "idmsa.apple.com", Some(now + 30 * 86_400)),
+            sample_live(
+                "X-APPLE-WEBAUTH-HSA-TRUST",
+                "hsa",
+                ".icloud.com",
+                Some(now - 1),
+            ),
+            sample_live("pref", "dark", ".icloud.com", None),
+            sample_live("X-APPLE-WEBAUTH-TOKEN", "x", "evil-icloud.com", None),
+        ];
+        let saved = plan_poll_promotion(&live, now);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].domain, ".icloud.com");
+        assert_eq!(saved[1].domain, "idmsa.apple.com");
+        assert!(saved.iter().all(|c| c.secure
+            && c.http_only
+            && c.same_site == "lax"
+            && c.expiration_date == now + 399 * 86_400));
+    }
+
+    #[test]
+    fn apple_domain_matching_rejects_spoofed_hosts() {
+        assert!(is_apple_family_domain(".icloud.com"));
+        assert!(is_apple_family_domain("www.icloud.com"));
+        assert!(is_apple_family_domain("idmsa.apple.com"));
+        assert!(is_apple_family_domain(".apple.com"));
+        assert!(is_apple_family_domain("www.icloud.com.cn"));
+        assert!(!is_apple_family_domain("evil-apple.com"));
+        assert!(!is_apple_family_domain("noticloud.com"));
     }
 
     #[test]
@@ -412,12 +529,22 @@ mod tests {
     }
 
     #[test]
-    fn cookie_url_matches_electron() {
-        assert_eq!(cookie_url(".icloud.com", "/"), "https://icloud.com/");
-        assert_eq!(
-            cookie_url("idmsa.apple.com", "/appleauth/auth"),
-            "https://idmsa.apple.com/appleauth/auth"
-        );
+    fn quitting_begin_is_one_shot() {
+        let q = Quitting::default();
+        assert!(!q.get());
+        assert!(q.begin());
+        assert!(q.get());
+        assert!(!q.begin());
+    }
+
+    #[test]
+    fn persisted_session_survives_months_without_rewriting_it() {
+        let now = 1_800_000_000;
+        let mut token = sample_live("X-APPLE-WEBAUTH-TOKEN", "tok", ".icloud.com", None);
+        let saved = plan_poll_promotion(&[token.clone()], now);
+        token.expiration_date = Some(saved[0].expiration_date);
+        let later = now + 180 * 86_400;
+        assert!(has_primary_icloud_session(&[token.clone()], later));
+        assert!(plan_poll_promotion(&[token], later).is_empty());
     }
 }
-

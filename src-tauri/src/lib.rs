@@ -6,12 +6,12 @@ mod cookies_webview2;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
-use tauri::{
-    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -19,6 +19,10 @@ use url::Url;
 const APP_NAME: &str = "iCloud Notes";
 const APP_URL: &str = "https://www.icloud.com/notes";
 const MAIN_WINDOW_LABEL: &str = "main";
+const REFRESH_SESSION_ARG: &str = "--refresh-session";
+
+static HOME_REDIRECTED: AtomicBool = AtomicBool::new(false);
+static REFRESH_ONLY: AtomicBool = AtomicBool::new(false);
 
 const SAFARI_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -51,51 +55,116 @@ const FONT_FIX_SCRIPT: &str = r#"
     }
     s.textContent = css;
   }
-  inject();
-  if (!window.__icloudWinFontFix) {
-    window.__icloudWinFontFix = true;
-    document.addEventListener('DOMContentLoaded', inject);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', inject, {once: true});
+  } else inject();
+})();
+"#;
+
+/// Select Apple's longer sign-in option once if offered. Leave 2FA and trust to the user.
+const KEEP_SIGNED_IN_SCRIPT: &str = r#"
+(function () {
+  var h = (location.hostname || '').toLowerCase();
+  if (location.protocol !== 'https:' || !['idmsa.apple.com', 'appleid.apple.com', 'signin.apple.com'].includes(h)) return;
+
+  var LABEL_RE = /keep me signed in|stay signed in|remember me|mantener.*sesi[oó]n|rester connect[eé]/i;
+
+  function labelTextFor(el, root) {
+    var parts = [el.getAttribute('aria-label') || '', el.name || '', el.id || ''];
+    if (el.id && root.querySelector) {
+      try {
+        var lbl = root.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl) parts.push(lbl.textContent || '');
+      } catch (_) {}
+    }
+    var parentLabel = el.closest ? el.closest('label') : null;
+    if (parentLabel) parts.push(parentLabel.textContent || '');
+    return parts.join(' ');
+  }
+
+  function scan(root) {
+    if (!root || !root.querySelectorAll) return;
+    var boxes = root.querySelectorAll('input[type="checkbox"]');
+    for (var i = 0; i < boxes.length; i++) {
+      var cb = boxes[i];
+      if (cb.disabled || cb.dataset.icloudAutoRemember) continue;
+      if (cb.id === 'remember-me' || LABEL_RE.test(labelTextFor(cb, root))) {
+        cb.dataset.icloudAutoRemember = '1';
+        if (!cb.checked) cb.click();
+      }
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+      if (all[j].shadowRoot) scan(all[j].shadowRoot);
+    }
+  }
+
+  scan(document);
+  if (!window.__icloudKeepSignedInObserver) {
+    var scheduled = false;
+    window.__icloudKeepSignedInObserver = new MutationObserver(function () {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(function () {
+        scheduled = false;
+        scan(document);
+      });
+    });
+    var target = document.documentElement || document;
+    window.__icloudKeepSignedInObserver.observe(target, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ['disabled']
+    });
   }
 })();
 "#;
 
-const TOOLBAR_REMOVE_SCRIPT: &str = r#"
+// Validation is best effort. Only Apple can issue fresh cookies.
+const SESSION_KEEPALIVE_PING_SCRIPT: &str = r#"
 (function () {
-  const SELECTORS = [
-    '.cloudos-toolbar-view',
-    'header.cloudos-toolbar.app',
-    'header.cloudos-toolbar'
-  ];
-  function removeToolbar(root) {
-    root = root || document;
-    for (const selector of SELECTORS) {
-      root.querySelectorAll?.(selector)?.forEach((el) => el.remove());
-    }
-    for (const frame of root.querySelectorAll?.('iframe') || []) {
-      try {
-        const doc = frame.contentDocument;
-        if (doc) removeToolbar(doc);
-      } catch (_) {}
-    }
-  }
-  removeToolbar();
-  if (!window.__icloudBaseToolbarObserver) {
-    let scheduled = false;
-    window.__icloudBaseToolbarObserver = new MutationObserver(() => {
-      if (scheduled) return;
-      scheduled = true;
-      requestAnimationFrame(() => {
-        scheduled = false;
-        removeToolbar();
-      });
-    });
-    window.__icloudBaseToolbarObserver.observe(document.documentElement, {
-      childList: true,
-      subtree: true
-    });
-  }
+  if (window !== window.top || location.origin !== 'https://www.icloud.com') return;
+  window.__icloudValidation = 0;
+  if (!navigator.onLine) { window.__icloudValidation = -1; return; }
+  const endpoint = 'https://setup.icloud.com/setup/ws/1/validate';
+  const entry = performance.getEntriesByType('resource').reverse().find(
+    e => e.name === endpoint || e.name.startsWith(endpoint + '?')
+  );
+  fetch(entry ? entry.name : endpoint, {
+    method: 'POST', body: 'null', credentials: 'include', redirect: 'error',
+    signal: AbortSignal.timeout(15000)
+  }).then(response => {
+    window.__icloudValidation = response.ok ? 1 :
+      (response.status >= 500 || response.status === 408 ? -1 : -2);
+  }).catch(() => { window.__icloudValidation = -1; });
 })();
 "#;
+
+/// WebView2's eval callback doesn't await promises. Wait for just the result
+/// code on a worker thread so even a hidden refresh can finish before exit.
+fn validate_session(window: &WebviewWindow) -> Result<bool, String> {
+    window
+        .eval(SESSION_KEEPALIVE_PING_SCRIPT)
+        .map_err(|e| e.to_string())?;
+    for _ in 0..32 {
+        std::thread::sleep(Duration::from_millis(500));
+        let (tx, rx) = std::sync::mpsc::channel();
+        window
+            .eval_with_callback("window.__icloudValidation", move |status| {
+                let _ = tx.send(status);
+            })
+            .map_err(|e| e.to_string())?;
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|e| e.to_string())?
+            .as_str()
+        {
+            "0" => continue,
+            "1" => return Ok(true),
+            "-2" => return Ok(false),
+            _ => return Err("validation unavailable".into()),
+        }
+    }
+    Err("validation timed out".into())
+}
 
 #[cfg(windows)]
 const WINDOW_CHROME_SCRIPT: &str = r#"
@@ -107,11 +176,8 @@ const WINDOW_CHROME_SCRIPT: &str = r#"
   var STYLE_ID = 'icloud-win-chrome-style';
   var ROOT_ID = 'icloud-win-chrome';
   var css = [
-    '.cloudos-toolbar-view,header.cloudos-toolbar.app,header.cloudos-toolbar,',
-    '.cw-toolbar,.toolbar-view,[class*="cloudos-toolbar"]{',
-    'display:none!important;height:0!important;min-height:0!important;',
-    'margin:0!important;padding:0!important;overflow:hidden!important;border:0!important;',
-    '}',
+    // Keep Apple's managed nodes attached during sign-in and app mounting.
+    '.cloudos-toolbar-view,header.cloudos-toolbar{display:none!important;}',
     'html{--icloud-win-chrome-h:28px;height:100%!important;overflow:hidden!important;}',
     'body{',
     'height:100%!important;max-height:100%!important;margin:0!important;',
@@ -163,23 +229,7 @@ const WINDOW_CHROME_SCRIPT: &str = r#"
       s.id = STYLE_ID;
       (document.head || document.documentElement).appendChild(s);
     }
-    s.textContent = css;
-  }
-
-  function stripAppleToolbar(root) {
-    root = root || document;
-    var selectors = [
-      '.cloudos-toolbar-view',
-      'header.cloudos-toolbar.app',
-      'header.cloudos-toolbar',
-      '.cw-toolbar',
-      '.toolbar-view'
-    ];
-    for (var i = 0; i < selectors.length; i++) {
-      root.querySelectorAll?.(selectors[i])?.forEach(function (el) {
-        el.remove();
-      });
-    }
+    if (s.textContent !== css) s.textContent = css;
   }
 
   var CHROME_PATH = '/__icloud_win_chrome__/';
@@ -199,7 +249,6 @@ const WINDOW_CHROME_SCRIPT: &str = r#"
 
   function ensureChrome() {
     ensureStyle();
-    stripAppleToolbar();
     var root = document.getElementById(ROOT_ID);
     if (root) return;
     root = document.createElement('div');
@@ -374,34 +423,15 @@ fn notify_download(app: &AppHandle, app_name: &str, path: Option<&Path>, success
             format!("Could not download {file_name}"),
         )
     };
-    let _ = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show();
+    let _ = app.notification().builder().title(title).body(body).show();
 }
 
-fn is_icloud_home_redirect(url: &Url, app_url: &Url) -> bool {
-    let Some(app_host) = app_url.host_str() else {
-        return false;
-    };
-    if !(app_host == "www.icloud.com" || app_host == "icloud.com") {
-        return false;
-    }
-    let app_path = app_url.path().trim_end_matches('/');
-    if app_path.is_empty() || app_path == "/" {
-        return false;
-    }
-
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if !(host == "www.icloud.com" || host == "icloud.com") {
-        return false;
-    }
-    let path = url.path().trim_end_matches('/');
-    path.is_empty() || path == "/"
+fn is_icloud_home(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(url.host_str(), Some("www.icloud.com" | "icloud.com"))
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 const RESTORE_RETRY_DELAYS_MS: [u64; 8] = [50, 100, 200, 400, 800, 1600, 3200, 5000];
@@ -419,29 +449,56 @@ fn is_apple_sign_in_url(url: &Url) -> bool {
     )
 }
 
-fn restore_session_then_navigate(app: AppHandle, window: WebviewWindow, url: Url) {
+fn restore_session_then_navigate(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: Url,
+    refresh_loaded: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
-        let mut restored = false;
         for delay_ms in RESTORE_RETRY_DELAYS_MS {
             std::thread::sleep(Duration::from_millis(delay_ms));
             match cookies::load_persisted_cookies(&app, &window) {
-                Ok(true) => {
-                    eprintln!("[cookies] restored persisted Apple cookies");
-                    restored = true;
-                    break;
-                }
-                Ok(false) => {
-                    eprintln!("[cookies] no persisted cookies");
-                    break;
-                }
+                Ok(()) => break,
                 Err(e) => eprintln!("[cookies] restore retry: {e}"),
             }
         }
-        if restored {
-            std::thread::sleep(Duration::from_millis(200));
+
+        if REFRESH_ONLY.load(Ordering::SeqCst) {
+            match cookies::webview_has_primary_session(&window) {
+                Ok(true) => {}
+                result => {
+                    if REFRESH_ONLY.load(Ordering::SeqCst) {
+                        app.exit(i32::from(result.is_err()));
+                        return;
+                    }
+                }
+            }
         }
+
         if let Err(e) = window.navigate(url) {
             eprintln!("[cookies] navigate after restore: {e}");
+            if REFRESH_ONLY.load(Ordering::SeqCst) {
+                app.exit(1);
+                return;
+            }
+        }
+        if REFRESH_ONLY.load(Ordering::SeqCst) {
+            for _ in 0..30 {
+                if refresh_loaded.load(Ordering::SeqCst) || !REFRESH_ONLY.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if REFRESH_ONLY.load(Ordering::SeqCst) {
+                let valid = refresh_loaded.load(Ordering::SeqCst)
+                    && matches!(validate_session(&window), Ok(true));
+                let saved = cookies::save_persisted_cookies(&window);
+                if REFRESH_ONLY.load(Ordering::SeqCst) {
+                    app.exit(i32::from(!valid || !matches!(saved, Ok(true))));
+                    return;
+                }
+            }
         }
         let _ = window.show();
         let _ = window.unminimize();
@@ -450,24 +507,21 @@ fn restore_session_then_navigate(app: AppHandle, window: WebviewWindow, url: Url
     });
 }
 
-fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let webview_data = app_data.join("webview");
-    let _ = std::fs::create_dir_all(&webview_data);
+fn build_main_window(
+    app: &AppHandle,
+    refresh_only: bool,
+    refresh_loaded: Arc<AtomicBool>,
+) -> tauri::Result<WebviewWindow> {
+    let webview_data = app.path().app_data_dir()?.join("webview");
+    std::fs::create_dir_all(&webview_data)?;
 
     let app_url = Url::parse(APP_URL).expect("valid app url");
     let blank_url = Url::parse("about:blank").expect("about:blank");
-    let app_for_nav = app.clone();
     let app_for_chrome = app.clone();
     let app_for_chrome_nw = app.clone();
     let app_for_open = app.clone();
     let app_for_download = app.clone();
-    let app_for_cookies = app.clone();
     let app_for_auth_window = app.clone();
-    let nav_target = app_url.clone();
 
     let mut builder =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::External(blank_url))
@@ -477,31 +531,43 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             .visible(false)
             .user_agent(SAFARI_UA)
             .data_directory(webview_data)
+            .initialization_script(include_str!("notes-startup.js"))
             .initialization_script_for_all_frames(FONT_FIX_SCRIPT)
-            .initialization_script_for_all_frames(TOOLBAR_REMOVE_SCRIPT);
+            .initialization_script_for_all_frames(KEEP_SIGNED_IN_SCRIPT);
+
+    if refresh_only {
+        builder = builder.skip_taskbar(true);
+    }
 
     #[cfg(windows)]
     {
         builder = builder
             .decorations(false)
             .shadow(true)
+            .additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI")
             .initialization_script(WINDOW_CHROME_SCRIPT);
     }
 
     let window = builder
         .on_page_load(move |window, payload| {
-            let _ = window.eval(FONT_FIX_SCRIPT);
-            let _ = window.eval(TOOLBAR_REMOVE_SCRIPT);
-            #[cfg(windows)]
-            {
-                let _ = window.eval(WINDOW_CHROME_SCRIPT);
+            if payload.event() != PageLoadEvent::Finished {
+                return;
             }
-            if payload.event() == PageLoadEvent::Finished && is_apple_family_url(payload.url()) {
-                let app = app_for_cookies.clone();
+            if payload.url().host_str() == Some("www.icloud.com") {
+                refresh_loaded.store(true, Ordering::SeqCst);
+            }
+            // A sign-in redirect can be transient. Never interrupt it or a Notes
+            // window that has already moved on since the home page finished.
+            if is_icloud_home(payload.url()) {
                 let win = window.clone();
+                let target = app_url.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = cookies::save_persisted_cookies_if_authed(&app, &win) {
-                        eprintln!("[cookies] save on auth: {e}");
+                    std::thread::sleep(Duration::from_secs(1));
+                    if cookies::webview_has_primary_session(&win).unwrap_or(false)
+                        && win.url().is_ok_and(|url| is_icloud_home(&url))
+                        && !HOME_REDIRECTED.swap(true, Ordering::Relaxed)
+                    {
+                        let _ = win.navigate(target);
                     }
                 });
             }
@@ -510,20 +576,6 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             if let Some(action) = chrome_action(url) {
                 handle_chrome_action(&app_for_chrome, action);
                 return false;
-            }
-            if is_icloud_home_redirect(url, &nav_target) {
-                let handle = app_for_nav.clone();
-                let target = nav_target.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    let Some(w) = handle.get_webview_window(MAIN_WINDOW_LABEL) else {
-                        return;
-                    };
-                    if cookies::webview_has_apple_auth(&w).unwrap_or(false) {
-                        let _ = w.navigate(target);
-                    }
-                });
-                return true;
             }
             true
         })
@@ -567,9 +619,9 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     {
         let _ = window.set_decorations(false);
         let _ = window.set_shadow(true);
-        let _ = window.set_background_color(Some(
-            tauri::window::Color::from((255u8, 255u8, 255u8, 255u8)),
-        ));
+        let _ = window.set_background_color(Some(tauri::window::Color::from((
+            255u8, 255u8, 255u8, 255u8,
+        ))));
     }
 
     Ok(window)
@@ -579,13 +631,23 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 pub fn run() {
     let app_url = Url::parse(APP_URL).expect("valid app url");
     let app_url_setup = app_url.clone();
+    let refresh_only = std::env::args_os().any(|a| a == REFRESH_SESSION_ARG);
+    REFRESH_ONLY.store(refresh_only, Ordering::SeqCst);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // Headless scheduled refresh should not wake or steal focus from an open window.
+            if argv.iter().any(|a| a == REFRESH_SESSION_ARG) {
+                return;
+            }
+            let was_hidden = REFRESH_ONLY.swap(false, Ordering::SeqCst);
             if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                if was_hidden {
+                    let _ = window.set_skip_taskbar(false);
+                }
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -595,32 +657,41 @@ pub fn run() {
             let handle = app.handle().clone();
             app.manage(cookies::Quitting::default());
 
-            let window = build_main_window(&handle)?;
-            restore_session_then_navigate(handle.clone(), window, app_url_setup);
+            let refresh_loaded = Arc::new(AtomicBool::new(false));
+            let window = build_main_window(
+                &handle,
+                REFRESH_ONLY.load(Ordering::SeqCst),
+                Arc::clone(&refresh_loaded),
+            )?;
+            restore_session_then_navigate(handle, window, app_url_setup, refresh_loaded);
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            match event {
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    if let Some(q) = window.app_handle().try_state::<cookies::Quitting>() {
-                        q.set(true);
-                    }
-                    if let Some(win) = window.app_handle().get_webview_window(MAIN_WINDOW_LABEL) {
-                        let _ = cookies::save_persisted_cookies(window.app_handle(), &win);
-                    }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let handle = window.app_handle().clone();
+                let first_close = handle
+                    .try_state::<cookies::Quitting>()
+                    .map(|q| q.begin())
+                    .unwrap_or(true);
+                api.prevent_close();
+                if !first_close {
+                    return;
                 }
-                _ => {}
+                // Flush cookies off the WebView2 UI thread so GetCookies never deadlocks.
+                let _ = window.hide();
+                let win = window.clone();
+                std::thread::spawn(move || {
+                    if let Some(wv) = handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                        if let Err(e) = cookies::save_persisted_cookies(&wv) {
+                            eprintln!("[cookies] close: {e}");
+                        }
+                    }
+                    let _ = win.destroy();
+                });
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app_handle, event| {
-            if let RunEvent::ExitRequested { .. } = event {
-                let app = app_handle.clone();
-                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                    let _ = cookies::save_persisted_cookies(&app, &window);
-                }
-            }
-        });
+        .run(|_app_handle, _event| {});
 }
