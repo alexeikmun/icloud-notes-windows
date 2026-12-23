@@ -17,6 +17,7 @@ use crate::cookies_webview2::{
 use {cookie::SameSite, tauri::webview::Cookie, time::OffsetDateTime};
 
 const PERSIST_COOKIE_TTL_SECS: i64 = 399 * 24 * 60 * 60;
+const CHECKPOINT_INTERVAL_SECS: u64 = 15;
 const KEEPALIVE_INTERVAL_SECS: i64 = 45 * 60;
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -128,14 +129,30 @@ fn cookie_key(name: &str, domain: &str, path: &str) -> (String, String, String) 
     )
 }
 
+fn active_token(c: &LiveCookie, now: i64) -> bool {
+    !c.value.is_empty()
+        && c.secure
+        && c.expiration_date.is_none_or(|exp| exp > now)
+        && is_apple_family_domain(&c.domain)
+        && is_primary_icloud_session_cookie(&c.name)
+}
+
 fn has_primary_icloud_session(cookies: &[LiveCookie], now: i64) -> bool {
-    cookies.iter().any(|c| {
-        !c.value.is_empty()
-            && c.secure
-            && c.expiration_date.is_none_or(|exp| exp > now)
-            && is_apple_family_domain(&c.domain)
-            && is_primary_icloud_session_cookie(&c.name)
-    })
+    cookies.iter().any(|c| active_token(c, now))
+}
+
+/// Schedule one check before a short expiry. Inside the final five minutes
+/// keep the ordinary interval so we don't hit Apple on every local poll.
+fn validation_deadline(cookies: &[LiveCookie], now: i64) -> Option<i64> {
+    let normal = now + KEEPALIVE_INTERVAL_SECS;
+    cookies
+        .iter()
+        .filter(|c| active_token(c, now))
+        .map(|c| match c.expiration_date {
+            Some(exp) if exp > now + 5 * 60 => normal.min(exp - 5 * 60),
+            _ => normal,
+        })
+        .min()
 }
 
 #[cfg(not(windows))]
@@ -314,14 +331,39 @@ pub fn load_persisted_cookies(app: &AppHandle, window: &WebviewWindow) -> Result
 }
 
 pub fn save_persisted_cookies(window: &WebviewWindow) -> Result<bool, String> {
+    Ok(check_session(window, true)?.is_some())
+}
+
+fn check_session(window: &WebviewWindow, persist: bool) -> Result<Option<i64>, String> {
     let _guard = SAVE_LOCK.lock().map_err(|e| e.to_string())?;
     let live = snapshot_live_cookies(window)?;
     let now = now_unix();
+    let deadline = validation_deadline(&live, now);
+    if !persist || deadline.is_none() {
+        return Ok(deadline);
+    }
     let changes = plan_poll_promotion(&live, now);
-    if !changes.is_empty() && apply_stored_cookies(window, &changes)? != changes.len() {
+    if changes.is_empty() {
+        return Ok(deadline);
+    }
+    if apply_stored_cookies(window, &changes)? != changes.len() {
         return Err("incomplete cookie save".into());
     }
-    Ok(has_primary_icloud_session(&live, now))
+    // Read back queued writes before destroying the view. Don't replay
+    // credentials if Apple removed or rotated them in the meantime.
+    let saved = snapshot_live_cookies(window)?;
+    if saved.iter().any(|c| {
+        c.expiration_date.is_none()
+            && changes.iter().any(|old| {
+                old.name == c.name
+                    && old.domain == c.domain
+                    && old.path == c.path
+                    && old.value == c.value
+            })
+    }) {
+        return Err("WebView2 still reports a session-only cookie".into());
+    }
+    Ok(validation_deadline(&saved, now_unix()))
 }
 
 fn is_quitting(app: &AppHandle) -> bool {
@@ -330,32 +372,127 @@ fn is_quitting(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Keep Apple in control of the cookie jar while signing in and loading Notes.
-/// Only persist session-only credentials on close or after validation.
+// Compare the same primary token before and after validation. Trust cookies,
+// a 200 response alone, or our own 399-day local expiry are not renewal.
+#[cfg(any(windows, test))]
+fn renewed(before: &[LiveCookie], after: &[LiveCookie], now: i64) -> bool {
+    before.iter().any(|old| {
+        active_token(old, now)
+            && old.name.eq_ignore_ascii_case("X-APPLE-WEBAUTH-TOKEN")
+            && old.expiration_date.is_some_and(|expiry| {
+                after.iter().any(|new| {
+                    new.name == old.name
+                        && new.domain == old.domain
+                        && new.path == old.path
+                        && active_token(new, now)
+                        && new.expiration_date.is_some_and(|next| {
+                            next > expiry && next > now + KEEPALIVE_INTERVAL_SECS
+                        })
+                })
+            })
+    })
+}
+
+fn validate_and_check_renewal(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(request) = crate::session_refresh::pending(window) {
+        // Exclude app-side cookie writes from this measurement.
+        let guard = SAVE_LOCK.lock().map_err(|e| e.to_string())?;
+        let before = snapshot_live_cookies(window)?;
+        if !has_primary_icloud_session(&before, now_unix()) {
+            return Ok(());
+        }
+        let status = request.with_file_name("refresh-status.txt");
+        let session = match crate::validate_session(window) {
+            Ok(session) if session != crate::AppleSession::SignedOut => session,
+            result => {
+                let _ = fs::write(
+                    status,
+                    "Could not confirm an active Apple session. Scheduling remains pending.",
+                );
+                return result.map(|_| ());
+            }
+        };
+        let after = snapshot_live_cookies(window)?;
+        let now = now_unix();
+        let extended = renewed(&before, &after, now);
+        drop(guard);
+        let result = if extended {
+            crate::session_refresh::schedule(window)
+                .map(|_| "Apple extended the login. Windows refresh task enabled.")
+        } else if session == crate::AppleSession::Short {
+            Ok("Apple granted a short login. Sign out and sign in again to get an extended one. Scheduling remains pending.")
+        } else {
+            Ok("Apple accepted the extended login but has not moved its expiry yet. Scheduling remains pending.")
+        };
+        let remaining = |cookies: &[LiveCookie]| {
+            cookies
+                .iter()
+                .filter(|c| {
+                    active_token(c, now) && c.name.eq_ignore_ascii_case("X-APPLE-WEBAUTH-TOKEN")
+                })
+                .filter_map(|c| c.expiration_date)
+                .min()
+                .map(|exp| format!("{} seconds", exp - now))
+                .unwrap_or_else(|| "unknown".into())
+        };
+        let message = result
+            .as_ref()
+            .copied()
+            .unwrap_or("Windows task registration failed.");
+        let _ = fs::write(status, format!("{message}\nLocal login lifetime remaining before check was {}. After check it was {}.\n", remaining(&before), remaining(&after)));
+        return result.map(|_| ()).map_err(|e| e.to_string());
+    }
+    crate::validate_session(window).map(|_| ())
+}
+
+pub fn save_on_close(window: &WebviewWindow) {
+    #[cfg(windows)]
+    if crate::session_refresh::first_probe(window) {
+        if let Err(e) = validate_and_check_renewal(window) {
+            eprintln!("[cookies] renewal check: {e}");
+        }
+    }
+    if let Err(e) = save_persisted_cookies(window) {
+        eprintln!("[cookies] close: {e}");
+    }
+}
+
+/// Save new and rotated sessions independently of network validation. Wait one
+/// extra poll when a login first appears so Apple can finish the handoff.
 pub fn start_cookie_poller(app: AppHandle, window: WebviewWindow) {
     std::thread::spawn(move || {
-        let mut deadline = now_unix() + KEEPALIVE_INTERVAL_SECS;
+        let mut deadline = None;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_secs(CHECKPOINT_INTERVAL_SECS));
             if is_quitting(&app) {
                 break;
             }
-            let now = now_unix();
-            if now < deadline && deadline - now <= KEEPALIVE_INTERVAL_SECS {
+            let suggested = match check_session(&window, deadline.is_some()) {
+                Ok(Some(due)) => due,
+                Ok(None) => {
+                    deadline = None;
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("[cookies] checkpoint: {e}");
+                    continue;
+                }
+            };
+            #[cfg(windows)]
+            let probe = deadline.is_some() && crate::session_refresh::first_probe(&window);
+            #[cfg(not(windows))]
+            let probe = false;
+            let due = deadline.unwrap_or(suggested).min(suggested);
+            if !probe && now_unix() < due {
+                deadline = Some(due);
                 continue;
             }
-            let result = webview_has_primary_session(&window).and_then(|signed_in| {
-                if signed_in && crate::validate_session(&window)? && !is_quitting(&app) {
-                    save_persisted_cookies(&window)?;
-                }
-                Ok(())
-            });
-            deadline = now_unix()
-                + if result.is_ok() {
-                    KEEPALIVE_INTERVAL_SECS
-                } else {
-                    5 * 60
-                };
+            let delay = match validate_and_check_renewal(&window) {
+                Ok(_) => KEEPALIVE_INTERVAL_SECS,
+                Err(_) => 5 * 60,
+            };
+            deadline = Some(now_unix() + delay);
         }
     });
 }
@@ -391,6 +528,34 @@ mod tests {
     }
 
     #[test]
+    fn schedule_only_when_apple_extends_the_same_active_login() {
+        let now = 1_800_000_000;
+        let token = |expires| sample_live("X-APPLE-WEBAUTH-TOKEN", "v1", ".icloud.com", expires);
+        let before = [token(Some(now + 3600))];
+        let longer = [token(Some(now + 7200))];
+        assert!(renewed(&before, &longer, now));
+        assert!(!renewed(&before, &before, now));
+        assert!(!renewed(&before, &[], now));
+        assert!(!renewed(&[token(None)], &longer, now));
+        assert!(!renewed(&[token(Some(now))], &longer, now));
+        assert!(!renewed(
+            &[token(Some(now + 60))],
+            &[token(Some(now + 120))],
+            now
+        ));
+        for name in ["X-APPLE-WEBAUTH-HSA-TRUST", "X-APPLE-WEBAUTH-USER"] {
+            assert!(!renewed(
+                &[sample_live(name, "v1", ".icloud.com", Some(now + 3600))],
+                &[sample_live(name, "v2", ".icloud.com", Some(now + 7200))],
+                now
+            ));
+        }
+        let mut other_scope = longer;
+        other_scope[0].domain = "www.icloud.com".into();
+        assert!(!renewed(&before, &other_scope, now));
+    }
+
+    #[test]
     fn only_live_tokens_trigger_validation() {
         let now = 1_800_000_000;
         for name in [
@@ -417,6 +582,47 @@ mod tests {
             &[sample_live(token, "v", ".icloud.com", Some(now + 1))],
             now
         ));
+    }
+
+    #[test]
+    fn short_expiry_advances_validation_once_and_sign_out_stops_it() {
+        let now = 1_800_000_000;
+        let expires = now + 20 * 60;
+        let token = sample_live("X-APPLE-WEBAUTH-TOKEN", "v1", ".icloud.com", Some(expires));
+        let cookies = [token];
+        let due = validation_deadline(&cookies, now).unwrap();
+        assert_eq!(due, expires - 5 * 60);
+        assert_eq!(
+            validation_deadline(&cookies, due),
+            Some(due + KEEPALIVE_INTERVAL_SECS)
+        );
+        assert_eq!(validation_deadline(&cookies, expires), None);
+        assert_eq!(validation_deadline(&cookies, now + 13 * 3600), None);
+        assert_eq!(validation_deadline(&[], now), None);
+        assert!(plan_poll_promotion(&cookies, now).is_empty());
+    }
+
+    #[test]
+    fn rotated_session_is_saved_before_network_validation() {
+        let now = 1_800_000_000;
+        let mut token = sample_live("X-APPLE-WEBAUTH-TOKEN", "v1", ".icloud.com", None);
+        let first = validation_deadline(std::slice::from_ref(&token), now).unwrap();
+        assert!(2 * CHECKPOINT_INTERVAL_SECS < (first - now) as u64);
+        token.value = "v2".into();
+        let saved = plan_poll_promotion(&[token], now + CHECKPOINT_INTERVAL_SECS as i64);
+        assert_eq!(saved[0].value, "v2");
+        assert_eq!(
+            validation_deadline(
+                &[sample_live(
+                    "X-APPLE-WEBAUTH-HSA-TRUST",
+                    "trusted",
+                    ".icloud.com",
+                    None
+                )],
+                now
+            ),
+            None
+        );
     }
 
     #[test]

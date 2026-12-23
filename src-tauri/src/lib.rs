@@ -3,6 +3,8 @@
 mod cookies;
 #[cfg(windows)]
 mod cookies_webview2;
+#[cfg(windows)]
+mod session_refresh;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -67,10 +69,13 @@ const KEEP_SIGNED_IN_SCRIPT: &str = r#"
   var h = (location.hostname || '').toLowerCase();
   if (location.protocol !== 'https:' || !['idmsa.apple.com', 'appleid.apple.com', 'signin.apple.com'].includes(h)) return;
 
-  var LABEL_RE = /keep me signed in|stay signed in|remember me|mantener.*sesi[oó]n|rester connect[eé]/i;
+  var LABEL_RE = /keep[\s_-]*me[\s_-]*signed[\s_-]*in|stay[\s_-]*signed[\s_-]*in|remember[\s_-]*me|mantener.*sesi[oó]n|rester connect[eé]/i;
 
   function labelTextFor(el, root) {
     var parts = [el.getAttribute('aria-label') || '', el.name || '', el.id || ''];
+    for (const id of (el.getAttribute('aria-labelledby') || '').split(/\s+/)) {
+      if (id) parts.push(root.getElementById(id)?.textContent || '');
+    }
     if (el.id && root.querySelector) {
       try {
         var lbl = root.querySelector('label[for="' + CSS.escape(el.id) + '"]');
@@ -82,24 +87,32 @@ const KEEP_SIGNED_IN_SCRIPT: &str = r#"
     return parts.join(' ');
   }
 
+  const options = {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ['disabled', 'aria-disabled', 'aria-label', 'aria-labelledby']
+  };
   function scan(root) {
     if (!root || !root.querySelectorAll) return;
-    var boxes = root.querySelectorAll('input[type="checkbox"]');
+    var boxes = root.querySelectorAll('input[type="checkbox"], [role="checkbox"][aria-checked]');
     for (var i = 0; i < boxes.length; i++) {
       var cb = boxes[i];
-      if (cb.disabled || cb.dataset.icloudAutoRemember) continue;
+      if (cb.disabled || cb.getAttribute('aria-disabled') === 'true' || cb.dataset.icloudAutoRemember) continue;
+      if (cb.querySelector('input[type="checkbox"]')) continue;
       if (cb.id === 'remember-me' || LABEL_RE.test(labelTextFor(cb, root))) {
         cb.dataset.icloudAutoRemember = '1';
-        if (!cb.checked) cb.click();
+        if (!cb.checked && cb.getAttribute('aria-checked') !== 'true') cb.click();
       }
     }
     var all = root.querySelectorAll('*');
     for (var j = 0; j < all.length; j++) {
-      if (all[j].shadowRoot) scan(all[j].shadowRoot);
+      const shadow = all[j].shadowRoot;
+      if (shadow) {
+        window.__icloudKeepSignedInObserver.observe(shadow, options);
+        scan(shadow);
+      }
     }
   }
 
-  scan(document);
   if (!window.__icloudKeepSignedInObserver) {
     var scheduled = false;
     window.__icloudKeepSignedInObserver = new MutationObserver(function () {
@@ -111,9 +124,8 @@ const KEEP_SIGNED_IN_SCRIPT: &str = r#"
       });
     });
     var target = document.documentElement || document;
-    window.__icloudKeepSignedInObserver.observe(target, {
-      childList: true, subtree: true, attributes: true, attributeFilter: ['disabled']
-    });
+    window.__icloudKeepSignedInObserver.observe(target, options);
+    scan(document);
   }
 })();
 "#;
@@ -128,19 +140,36 @@ const SESSION_KEEPALIVE_PING_SCRIPT: &str = r#"
   const entry = performance.getEntriesByType('resource').reverse().find(
     e => e.name === endpoint || e.name.startsWith(endpoint + '?')
   );
-  fetch(entry ? entry.name : endpoint, {
-    method: 'POST', body: 'null', credentials: 'include', redirect: 'error',
+  // Keep iCloud's client/build parameters but never replay an earlier request ID.
+  const url = new URL(entry ? entry.name : endpoint);
+  url.searchParams.set('requestId', crypto.randomUUID());
+  fetch(url.href, {
+    method: 'POST', credentials: 'include', redirect: 'error',
     signal: AbortSignal.timeout(15000)
-  }).then(response => {
-    window.__icloudValidation = response.ok ? 1 :
-      (response.status >= 500 || response.status === 408 ? -1 : -2);
+  }).then(async response => {
+    if (!response.ok) {
+      window.__icloudValidation = response.status >= 500 || response.status === 408 ? -1 : -2;
+      return;
+    }
+    // A successful HTTP response can still be a signed-out page. Only
+    // expose a status code to Rust, never the account response.
+    const data = await response.json();
+    window.__icloudValidation = !(data?.dsInfo && data?.webservices) ? -2 : data.isExtendedLogin ? 2 : 1;
   }).catch(() => { window.__icloudValidation = -1; });
 })();
 "#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppleSession {
+    SignedOut,
+    /// Signed in without "Keep me signed in". Apple ends these within hours.
+    Short,
+    Extended,
+}
+
 /// WebView2's eval callback doesn't await promises. Wait for just the result
 /// code on a worker thread so even a hidden refresh can finish before exit.
-fn validate_session(window: &WebviewWindow) -> Result<bool, String> {
+fn validate_session(window: &WebviewWindow) -> Result<AppleSession, String> {
     window
         .eval(SESSION_KEEPALIVE_PING_SCRIPT)
         .map_err(|e| e.to_string())?;
@@ -158,8 +187,9 @@ fn validate_session(window: &WebviewWindow) -> Result<bool, String> {
             .as_str()
         {
             "0" => continue,
-            "1" => return Ok(true),
-            "-2" => return Ok(false),
+            "1" => return Ok(AppleSession::Short),
+            "2" => return Ok(AppleSession::Extended),
+            "-2" => return Ok(AppleSession::SignedOut),
             _ => return Err("validation unavailable".into()),
         }
     }
@@ -469,7 +499,8 @@ fn restore_session_then_navigate(
                 Ok(true) => {}
                 result => {
                     if REFRESH_ONLY.load(Ordering::SeqCst) {
-                        app.exit(i32::from(result.is_err()));
+                        // Distinguish a missing session from successful validation.
+                        app.exit(if result.is_err() { 1 } else { 2 });
                         return;
                     }
                 }
@@ -492,7 +523,10 @@ fn restore_session_then_navigate(
             }
             if REFRESH_ONLY.load(Ordering::SeqCst) {
                 let valid = refresh_loaded.load(Ordering::SeqCst)
-                    && matches!(validate_session(&window), Ok(true));
+                    && matches!(
+                        validate_session(&window),
+                        Ok(AppleSession::Short | AppleSession::Extended)
+                    );
                 let saved = cookies::save_persisted_cookies(&window);
                 if REFRESH_ONLY.load(Ordering::SeqCst) {
                     app.exit(i32::from(!valid || !matches!(saved, Ok(true))));
@@ -533,7 +567,8 @@ fn build_main_window(
             .data_directory(webview_data)
             .initialization_script(include_str!("notes-startup.js"))
             .initialization_script_for_all_frames(FONT_FIX_SCRIPT)
-            .initialization_script_for_all_frames(KEEP_SIGNED_IN_SCRIPT);
+            .initialization_script_for_all_frames(KEEP_SIGNED_IN_SCRIPT)
+            .initialization_script_for_all_frames(include_str!("extended-login.js"));
 
     if refresh_only {
         builder = builder.skip_taskbar(true);
@@ -634,7 +669,7 @@ pub fn run() {
     let refresh_only = std::env::args_os().any(|a| a == REFRESH_SESSION_ARG);
     REFRESH_ONLY.store(refresh_only, Ordering::SeqCst);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -683,15 +718,30 @@ pub fn run() {
                 let win = window.clone();
                 std::thread::spawn(move || {
                     if let Some(wv) = handle.get_webview_window(MAIN_WINDOW_LABEL) {
-                        if let Err(e) = cookies::save_persisted_cookies(&wv) {
-                            eprintln!("[cookies] close: {e}");
-                        }
+                        cookies::save_on_close(&wv);
                     }
                     let _ = win.destroy();
                 });
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|_app_handle, _event| {});
+        .expect("error while building tauri application");
+
+    #[cfg(windows)]
+    if refresh_only {
+        // Wry exits the loop with zero even for app.exit(1). Pass the requested
+        // status to Task Scheduler after the event loop has cleaned up.
+        let requested = std::rc::Rc::new(std::cell::Cell::new(None));
+        let output = requested.clone();
+        let code = app.run_return(move |_, event| {
+            if let tauri::RunEvent::ExitRequested {
+                code: Some(code), ..
+            } = event
+            {
+                output.set(Some(code));
+            }
+        });
+        std::process::exit(requested.get().unwrap_or(code));
+    }
+    app.run(|_, _| {});
 }
